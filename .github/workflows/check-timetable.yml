@@ -175,8 +175,9 @@ jobs:
 
       # Meldet sich selbst, statt darauf zu hoffen, dass jemand in den
       # Actions-Tab schaut. Greift bei allem, was den Lauf scheitern
-      # laesst: abgelehnte Zugangsdaten, ein anhaltender Ausfall (siehe
-      # FAILURE_LIMIT in bot.py), eine uebersehene Ausnahme, ein Timeout.
+      # laesst: abgelehnte Zugangsdaten, eine uebersehene Ausnahme, ein
+      # Timeout. Ein WebUntis-Ausfall gehoert seit 2.14 nicht mehr dazu --
+      # den meldet der Bot selbst und probiert weiter (Stoerungsmelder).
       #
       # Abgebrochene Laeufe loesen das NICHT aus -- "cancelled" ist kein
       # "failure". Das ist wichtig, denn die Laufkette bricht staendig

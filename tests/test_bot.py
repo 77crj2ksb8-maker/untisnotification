@@ -34,6 +34,8 @@ import logging
 import os
 import re
 import subprocess
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -110,6 +112,31 @@ def cfg():
 def _kein_schlaf(monkeypatch):
     """Kein Test darf echte Sekunden verbrauchen."""
     monkeypatch.setattr(bot.time, "sleep", lambda _s: None)
+
+
+#: Der echte Stoerungsmelder -- vor dem Austausch durch die Attrappe unten.
+ECHTER_MELDER = bot.Stoerungsmelder
+
+
+class MelderAttrappe:
+    """Statt des Stoerungsmelders: merkt sich nur, was watch() ihm meldet."""
+
+    def __init__(self, _cfg, state_path=None):
+        self.protokoll = []
+
+    def fehlschlag(self, meldung):
+        self.protokoll.append(("fehlschlag", meldung))
+
+    def erfolg(self):
+        self.protokoll.append(("erfolg",))
+
+
+@pytest.fixture(autouse=True)
+def _stoerungen_nur_im_protokoll(monkeypatch):
+    """watch() meldet eine Stoerung per Telegram und notiert sie in der
+    echten state.json -- in einem Test weder das eine noch das andere. Wer
+    den echten Melder prueft, nimmt ECHTER_MELDER mit eigenem Pfad."""
+    monkeypatch.setattr(bot, "Stoerungsmelder", MelderAttrappe)
 
 
 @pytest.fixture(autouse=True)
@@ -3403,13 +3430,37 @@ def test_watch_haelt_drei_fehlschlaege_aus(cfg, monkeypatch):
     assert code == 0 and laeufe > 3
 
 
-def test_watch_bricht_nach_failure_limit_ab(cfg, monkeypatch):
-    """SICHERHEITSNETZ: Bei einem Dauerausfall muss watch mit Exit 1 enden
-    -- daran haengt der Schritt "Stoerung melden" (if: failure()) im
-    Workflow. Ohne ihn bliebe ein kaputter Bot voellig stumm."""
-    fehler = [bot.Result(bot.FAILED, message="weg")] * bot.FAILURE_LIMIT
-    code, laeufe = watch_mit(monkeypatch, cfg, fehler, minutes=120)
-    assert code == 1 and laeufe == bot.FAILURE_LIMIT
+def test_watch_gibt_bei_einer_stoerung_nicht_auf(cfg, monkeypatch):
+    """SICHERHEITSNETZ: Am 21.12. war WebUntis von GitHub aus zwei Stunden
+    nicht zu erreichen. Der Lauf gab nach sechs Fehlschlaegen mit Exit 1
+    auf, ohne Nachfolger -- die Kette stand, bis der Zeitplaner einsprang.
+    Ein Lauf in einer Stoerung probiert jetzt bis zu seinem Ende weiter;
+    gemeldet wird sie vom Stoerungsmelder, nicht vom Abbruch.
+
+    Mutationstest: in watch nach FAILURE_LIMIT Fehlschlaegen wieder mit
+    return 1 aussteigen -> dieser Test muss rot werden.
+    """
+    fehler = [bot.Result(bot.FAILED, message="weg")] * 100
+    code, laeufe = watch_mit(monkeypatch, cfg, fehler, minutes=330)
+    assert code == 0 and laeufe > 2 * bot.FAILURE_LIMIT
+
+
+def test_watch_meldet_dem_melder_jeden_durchlauf(cfg, monkeypatch):
+    folge = [bot.Result(bot.FAILED, message="weg"), bot.Result(bot.OK),
+             bot.Result(bot.IDLE)]
+    monkeypatch.setattr(bot, "check_once", lambda _c: folge.pop(0))
+    melder = MelderAttrappe(cfg)
+    uhr = Uhr()
+    bot.watch(cfg, 19, 300, sleeper=uhr.schlafe, clock=uhr, melder=melder)
+    assert melder.protokoll == [("fehlschlag", "weg"), ("erfolg",), ("erfolg",)]
+
+
+def test_watch_fataler_fehler_beendet_trotzdem(cfg, monkeypatch):
+    """Was ein Mensch beheben muss (Passwort, Token), endet weiter mit
+    Exit 1 -- daran haengt "Stoerung melden" im Workflow."""
+    folge = [bot.Result(bot.OK), bot.Result(bot.FAILED, message="Passwort", fatal=True)]
+    code, laeufe = watch_mit(monkeypatch, cfg, folge, minutes=330)
+    assert code == 1 and laeufe == 2
 
 
 def test_watch_streckt_den_takt_nach_fehlschlaegen(cfg, monkeypatch):
@@ -3600,8 +3651,240 @@ def test_watch_ueberlebt_ein_kaputtes_lebenszeichen(cfg, monkeypatch):
 
 
 # ===========================================================================
+#  Stoerungen: einmal melden, danach entwarnen
+# ===========================================================================
+
+@pytest.fixture
+def stoerwelt(cfg, monkeypatch, tmp_path):
+    """Ein echter Stoerungsmelder mit eigenem Zustand und protokolliertem
+    Versand. Die Uhr steht auf Montag, 10:54, und laesst sich stellen."""
+    welt = {"gesendet": [], "commits": 0, "jetzt": dt.datetime(2026, 12, 21, 10, 54),
+            "senden_kaputt": False}
+    pfad = tmp_path / "state.json"
+    bot.save_state([lesson()], FENSTER, pfad)
+
+    def senden(_cfg, text, **_k):
+        if welt["senden_kaputt"]:
+            raise bot.TelegramError("sendMessage -> 502")
+        welt["gesendet"].append(text)
+        return 1
+
+    def commit(_pfad):
+        welt["commits"] += 1
+        return True
+
+    monkeypatch.setattr(bot, "send", senden)
+    monkeypatch.setattr(bot, "commit_state", commit)
+    monkeypatch.setattr(bot, "now_local", lambda _tz: welt["jetzt"])
+    welt["pfad"] = pfad
+    welt["melder"] = lambda: ECHTER_MELDER(cfg, pfad)
+    return welt
+
+
+def test_stoerung_wird_erst_ab_failure_limit_gemeldet(stoerwelt):
+    melder = stoerwelt["melder"]()
+    for _ in range(bot.FAILURE_LIMIT - 1):
+        melder.fehlschlag("Verbindung zu x fehlgeschlagen: reset")
+    assert stoerwelt["gesendet"] == []
+    melder.fehlschlag("Verbindung zu x fehlgeschlagen: reset")
+    (text,) = stoerwelt["gesendet"]
+    assert "Stundenplan gerade nicht abrufbar" in text and "Seit 10:54 Uhr" in text
+    assert "Verbindung zu x fehlgeschlagen: reset" in text
+    assert bot.load_state(stoerwelt["pfad"]).stoerung == "2026-12-21T10:54"
+    assert stoerwelt["commits"] == 1
+    for _ in range(10):
+        melder.fehlschlag("weiter weg")
+    assert len(stoerwelt["gesendet"]) == 1
+
+
+def test_stoerung_wird_auch_ueber_die_uebergabe_nur_einmal_gemeldet(stoerwelt):
+    """SICHERHEITSNETZ: Eine lange Stoerung ueberdauert die Uebergabe an
+    den Nachfolger, der nichts im Speicher hat. Die Notiz in state.json
+    haelt es bei einer Meldung -- und er entwarnt trotzdem, sobald es geht.
+
+    Mutationstest: in Stoerungsmelder.fehlschlag die Abfrage der Notiz
+    ("if self._notiz()") streichen -> dieser Test muss rot werden.
+    """
+    vorgaenger = stoerwelt["melder"]()
+    for _ in range(bot.FAILURE_LIMIT):
+        vorgaenger.fehlschlag("weg")
+    stoerwelt["jetzt"] = dt.datetime(2026, 12, 21, 16, 30)
+    nachfolger = stoerwelt["melder"]()
+    for _ in range(3 * bot.FAILURE_LIMIT):
+        nachfolger.fehlschlag("immer noch weg")
+    assert len(stoerwelt["gesendet"]) == 1
+
+    stoerwelt["jetzt"] = dt.datetime(2026, 12, 21, 17, 5)
+    nachfolger.erfolg()
+    assert len(stoerwelt["gesendet"]) == 2
+    assert stoerwelt["gesendet"][1].startswith("<b>✅ untisbot läuft wieder</b>")
+    assert "von 10:54 Uhr bis 17:05 Uhr" in stoerwelt["gesendet"][1]
+    assert bot.load_state(stoerwelt["pfad"]).stoerung == ""
+
+
+def test_nachfolger_entwarnt_beim_ersten_gelungenen_durchlauf(stoerwelt):
+    """Endet die Stoerung genau mit der Uebergabe, kennt nur die Notiz sie."""
+    vorgaenger = stoerwelt["melder"]()
+    for _ in range(bot.FAILURE_LIMIT):
+        vorgaenger.fehlschlag("weg")
+    stoerwelt["melder"]().erfolg()
+    meldung, entwarnung = stoerwelt["gesendet"]
+    assert "nicht abrufbar" in meldung and "läuft wieder" in entwarnung
+
+
+def test_ohne_stoerung_keine_entwarnung_und_nur_ein_blick_in_den_zustand(
+        stoerwelt, monkeypatch):
+    gelesen = []
+    echt = bot.load_state
+    monkeypatch.setattr(bot, "load_state",
+                        lambda *a, **k: gelesen.append(1) or echt(*a, **k))
+    melder = stoerwelt["melder"]()
+    for _ in range(20):
+        melder.erfolg()
+    melder.fehlschlag("einmal weg")
+    melder.erfolg()
+    assert stoerwelt["gesendet"] == []
+    assert len(gelesen) == 2        # beim ersten Durchlauf und nach dem Fehlschlag
+
+
+def test_kurze_stoerung_ohne_meldung_auch_ohne_entwarnung(stoerwelt):
+    melder = stoerwelt["melder"]()
+    for _ in range(bot.FAILURE_LIMIT - 1):
+        melder.fehlschlag("weg")
+    melder.erfolg()
+    assert stoerwelt["gesendet"] == []
+
+
+def test_stoerung_ohne_zustand_trotzdem_nur_einmal_je_lauf(stoerwelt):
+    """Beim allerersten Lauf gibt es keine state.json fuer die Notiz."""
+    stoerwelt["pfad"].unlink()
+    melder = stoerwelt["melder"]()
+    for _ in range(3 * bot.FAILURE_LIMIT):
+        melder.fehlschlag("weg")
+    melder.erfolg()
+    assert len(stoerwelt["gesendet"]) == 2      # Meldung und Entwarnung
+    assert not stoerwelt["pfad"].exists()
+
+
+def test_stoerungsmelder_stoert_die_ueberwachung_nie(stoerwelt, caplog):
+    """SICHERHEITSNETZ: Der Melder laeuft in der Schleife von watch(),
+    deren Netz nur check_once faengt. Ist Telegram auch noch weg, darf das
+    den Lauf nicht beenden; der naechste Fehlschlag versucht es erneut.
+
+    Mutationstest: in Stoerungsmelder.fehlschlag das try/except entfernen
+    -> dieser Test muss rot werden.
+    """
+    stoerwelt["senden_kaputt"] = True
+    melder = stoerwelt["melder"]()
+    for _ in range(bot.FAILURE_LIMIT + 2):
+        melder.fehlschlag("weg")
+    melder.erfolg()                              # Entwarnung scheitert auch
+    assert "Stoerungsmeldung nicht verschickt" in caplog.text
+    stoerwelt["senden_kaputt"] = False
+    for _ in range(bot.FAILURE_LIMIT):
+        melder.fehlschlag("wieder weg")
+    assert len(stoerwelt["gesendet"]) == 1       # jetzt klappt es
+
+
+def test_check_loescht_die_stoerungsnotiz_nicht(stoerwelt):
+    """check_once weiss nichts von der Stoerung; sein Speichern darf die
+    Notiz nicht loeschen, sonst kaeme nach der Uebergabe keine Entwarnung."""
+    bot.save_state([lesson()], FENSTER, stoerwelt["pfad"], stoerung="2026-12-21T10:54")
+    assert bot.save_state([lesson()], FENSTER, stoerwelt["pfad"]) is False
+    assert bot.save_state([lesson(rooms=("R1",))], FENSTER, stoerwelt["pfad"]) is True
+    assert bot.load_state(stoerwelt["pfad"]).stoerung == "2026-12-21T10:54"
+
+
+def test_stoerungsnotiz_bleibt_verschluesselt(stoerwelt, cfg):
+    stoerwelt["pfad"].unlink()
+    bot.save_state([lesson(subjects=("Mathe",))], FENSTER, stoerwelt["pfad"],
+                   schluessel=SCHLUESSEL)
+    melder = ECHTER_MELDER(dataclasses.replace(cfg, state_key=SCHLUESSEL),
+                           stoerwelt["pfad"])
+    for _ in range(bot.FAILURE_LIMIT):
+        melder.fehlschlag("weg")
+    roh = stoerwelt["pfad"].read_text(encoding="utf-8")
+    assert "Mathe" not in roh and "stoerung" not in roh
+    assert bot.load_state(stoerwelt["pfad"], SCHLUESSEL).stoerung == "2026-12-21T10:54"
+
+
+def test_stoerungstext():
+    jetzt = dt.datetime(2026, 12, 21, 12, 0)
+    text = bot.stoerungstext(dt.datetime(2026, 12, 20, 22, 10), "Fehler <x>\nZeile 2",
+                             jetzt)
+    assert "Seit 20.12., 22:10 Uhr klappt keine Abfrage" in text
+    assert "<i>Fehler &lt;x&gt;</i>" in text and "Zeile 2" not in text
+    assert bot.entwarnungstext(None, jetzt) == (
+        "<b>✅ untisbot läuft wieder</b>\n\n"
+        "Änderungen aus dieser Zeit sind nachgeholt.")
+
+
+# ===========================================================================
 #  WebUntis-Randschicht  (mit Attrappen)
 # ===========================================================================
+
+def anmeldung_mit(monkeypatch, *ausgaenge):
+    """Ersetzt die webuntis-Bibliothek: login() wirft der Reihe nach die
+    gegebenen Ausnahmen, None heisst Erfolg. -> (Anmeldeversuche, Pausen)"""
+    versuche, pausen = [], []
+
+    class Sitzung:
+        def __init__(self, **_kw):
+            pass
+
+        def login(self):
+            versuche.append(1)
+            ausgang = ausgaenge[len(versuche) - 1]
+            if ausgang is not None:
+                raise ausgang
+
+        def logout(self, suppress_errors=False):
+            pass
+
+    monkeypatch.setitem(sys.modules, "webuntis", types.SimpleNamespace(Session=Sitzung))
+    monkeypatch.setattr(bot.time, "sleep", pausen.append)
+    return versuche, pausen
+
+
+def test_anmeldung_versucht_es_nach_einem_abbruch_erneut(cfg, monkeypatch):
+    """Am 21.12. brachen von GitHub aus zwei Stunden lang einzelne
+    Verbindungen ab; der naechste Versuch ging oft durch. Ohne Wiederholung
+    kostete jeder Abbruch einen ganzen Takt."""
+    abbruch = bot.requests.ConnectionError(
+        "('Connection aborted.', ConnectionResetError(104, 'Connection reset'))")
+    versuche, pausen = anmeldung_mit(monkeypatch, abbruch,
+                                     bot.requests.exceptions.SSLError("EOF"), None)
+    with bot.Untis(cfg):
+        pass
+    assert len(versuche) == 3 and pausen == list(bot.VERBINDUNGSPAUSEN)
+
+
+def test_anmeldung_gibt_nach_den_wiederholungen_auf(cfg, monkeypatch):
+    fehler = bot.requests.Timeout("zu langsam")
+    versuche, pausen = anmeldung_mit(monkeypatch, fehler, fehler, fehler)
+    with pytest.raises(bot.UntisError, match=r"Verbindung zu .* fehlgeschlagen"):
+        bot.Untis(cfg).__enter__()
+    assert len(versuche) == 3 and len(pausen) == 2
+
+
+def test_anmeldung_wiederholt_keine_abgelehnte_anmeldung(cfg, monkeypatch):
+    """Ein falsches Passwort waere beim zweiten Versuch dasselbe -- und
+    zu viele Fehlversuche koennen ein Konto sperren."""
+    class BadCredentialsError(Exception):
+        pass
+
+    versuche, pausen = anmeldung_mit(monkeypatch, BadCredentialsError("nein"))
+    with pytest.raises(bot.AuthError):
+        bot.Untis(cfg).__enter__()
+    assert len(versuche) == 1 and pausen == []
+
+
+def test_anmeldung_wiederholt_keine_fehlerantwort(cfg, monkeypatch):
+    versuche, pausen = anmeldung_mit(monkeypatch, RuntimeError("Server sagt nein"))
+    with pytest.raises(bot.UntisError):
+        bot.Untis(cfg).__enter__()
+    assert len(versuche) == 1 and pausen == []
+
 
 class FakeYear:
     def __init__(self, name, start, end):
@@ -4707,12 +4990,10 @@ def test_kettenworkflow_gibt_es():
     assert (WURZEL / ".github" / "workflows" / bot.KETTEN_WORKFLOW).is_file()
 
 
-@pytest.mark.parametrize("sekunden,fehlgeschlagen,faellig", [
-    (0, False, False), (19 * 60 + 59, False, False),
-    (20 * 60, False, True), (330 * 60, False, True),
-    (20 * 60, True, False), (330 * 60, True, False)])
-def test_nachfolger_faellig(sekunden, fehlgeschlagen, faellig):
-    assert bot.nachfolger_faellig(float(sekunden), fehlgeschlagen) is faellig
+@pytest.mark.parametrize("sekunden,faellig", [
+    (0, False), (19 * 60 + 59, False), (20 * 60, True), (330 * 60, True)])
+def test_nachfolger_faellig(sekunden, faellig):
+    assert bot.nachfolger_faellig(float(sekunden)) is faellig
 
 
 class GitHubAttrappe:
@@ -4782,28 +5063,23 @@ def test_watch_meldet_nachfolger_erst_nach_mindestlaufzeit(cfg, monkeypatch):
     assert zeitpunkt >= bot.NACHFOLGER_MINDESTLAUFZEIT
 
 
-def test_watch_meldet_nach_fehlschlag_keinen_nachfolger(cfg, monkeypatch):
-    """SICHERHEITSNETZ: Ein Lauf, der gerade in einer Stoerung steckt, meldet
-    keinen Nachfolger an, sondern wartet auf den naechsten gelungenen
-    Durchlauf. Sonst erbte der Nachfolger die Stoerung, bricht wie der
-    Vorgaenger nach sechs Fehlschlaegen ab, und jede Runde kaeme eine
-    Stoermeldung -- statt einer, nach der der Wachhund mit Pause uebernimmt.
+def test_watch_haelt_die_kette_auch_in_einer_stoerung(cfg, monkeypatch):
+    """SICHERHEITSNETZ: Ein Lauf, der von Anfang an nur scheitert, meldet ab
+    Minute 20 trotzdem seinen Nachfolger an. Bis 2.13 wartete er auf einen
+    gelungenen Durchlauf -- am 21.12. kam keiner, und die Kette riss ab.
+    Der Nachfolger soll genau das: weiterprobieren. Der Sturmschutz bleibt
+    die Mindestlaufzeit.
 
-    Mutationstest: in nachfolger_faellig "and not fehlgeschlagen" streichen
-    -> dieser Test muss rot werden.
+    Mutationstest: in watch die Anmeldung an "result.status != FAILED"
+    knuepfen -> dieser Test muss rot werden.
     """
-    folge = [bot.Result(bot.OK)] * 4 + [bot.Result(bot.FAILED, message="weg")]
+    folge = [bot.Result(bot.FAILED, message="weg")] * 100
     angemeldet = []
-    kette_mit(monkeypatch, cfg, folge, 120,
-              lambda n, t: angemeldet.append(n) or "main")
-    assert angemeldet == [6]
-
-    # Ein Lauf, der ab Minute 20 nur noch scheitert, meldet nie an.
-    folge = [bot.Result(bot.OK)] * 4 + [bot.Result(bot.FAILED, message="weg")] * 6
-    angemeldet.clear()
     code, _ = kette_mit(monkeypatch, cfg, folge, 330,
-                        lambda n, t: angemeldet.append(n) or "main")
-    assert code == 1 and angemeldet == []
+                        lambda n, t: angemeldet.append(t) or "main")
+    assert code == 0
+    (zeitpunkt,) = angemeldet
+    assert zeitpunkt >= bot.NACHFOLGER_MINDESTLAUFZEIT
 
 
 def test_watch_anmeldefehler_stoert_die_ueberwachung_nicht(cfg, monkeypatch,

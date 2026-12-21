@@ -9,6 +9,21 @@ auch die Mutationsproben, die Messreihen und die Begründungen, warum etwas
 über „Use this template" entsteht, beginnt mit einem einzigen Commit und hat
 diese Historie nicht.
 
+## 2.14.0 — 2026-12-21
+
+**Eine WebUntis-Störung legt die Kette nicht mehr lahm.** Am 21.12. brachen
+von GitHub aus ab 8 Uhr erst einzelne, ab 10 Uhr alle Verbindungen zum
+WebUntis-Server ab („Connection reset", „SSL EOF") — von außerhalb von GitHub
+antwortete derselbe Server normal. Der Lauf gab nach sechs Fehlschlägen mit
+Exit 1 auf, und weil er in der Störung keinen Nachfolger anmelden durfte,
+stand die ganze Kette. Jetzt probiert ein Lauf in einer Störung bis zu seinem
+Ende weiter und meldet seinen Nachfolger trotzdem an. Gemeldet wird die Störung
+einmal per Telegram — auch über die Übergabe hinweg, die Notiz steht in
+`state.json` —, und sobald es wieder geht, kommt eine Entwarnung. Bricht die
+Verbindung schon beim Anmelden ab, versucht es der Bot nach 5 und 15 Sekunden
+erneut. Exit 1 und die Workflow-Störmeldung gibt es nur noch für das, was ein
+Mensch beheben muss. 18 Mutationsproben, alle gefangen.
+
 ## 2.13.0 — 2026-10-06
 
 **Woche, Knöpfe, Abendvorschau, `/status`, verschlüsselter Zustand.** `/week`

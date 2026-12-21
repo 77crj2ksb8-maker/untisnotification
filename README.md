@@ -345,11 +345,12 @@ dann aus, wenn ein Lauf nie bis dorthin kam. Seit 2.10 geschieht sie mitten im
 Lauf, und scheitert sie (etwa weil die GitHub-API kurz hakt), versucht es jeder
 weitere Durchlauf erneut, über fünf Stunden hinweg.
 
-Angemeldet wird erst nach **20 Minuten** und **nie direkt nach einem
-gescheiterten Durchlauf**. Sonst könnte ein Fehler, der jeden Lauf sofort
-beendet, eine Schleife im Minutentakt erzeugen — jede Runde mit
-WebUntis-Anmeldung und Störmeldung —, und ein Lauf, der gerade in einer Störung
-steckt, reichte sie an seinen Nachfolger weiter.
+Angemeldet wird erst nach **20 Minuten**. Sonst könnte ein Fehler, der jeden
+Lauf sofort beendet, eine Schleife im Minutentakt erzeugen — jede Runde mit
+WebUntis-Anmeldung und Störmeldung. Ein Lauf, der gerade in einer Störung
+steckt, meldet seinen Nachfolger trotzdem an: Der soll weiterprobieren. Bis
+2.13 wartete er stattdessen auf einen gelungenen Durchlauf — am 21.12. kam
+keiner, und die Kette stand.
 
 Den Takt innerhalb eines Laufs macht der Bot selbst — und zwar nach Tageszeit:
 alle 5 Minuten werktags zwischen 6 und 19 Uhr, sonst alle 30 Minuten. Nachts im
@@ -379,14 +380,24 @@ sie kein zweites Mal.
 Der Bot meldet sich von selbst — zweistufig, weil ein Job, der nie startet,
 sich auch nicht beschweren kann.
 
-**Ein Lauf scheitert** → der Workflow schickt eine Telegram-Meldung mit Link
-zum fehlgeschlagenen Lauf. Das greift bei abgelehnten Zugangsdaten, einem
-anhaltenden Ausfall, einer übersehenen Ausnahme und beim Timeout.
+**WebUntis ist nicht zu erreichen** → der Bot probiert weiter und meldet sich
+**einmal**: nach sechs Fehlschlägen in Folge (tagsüber knapp eine Stunde,
+nachts drei) kommt „Stundenplan gerade nicht abrufbar", und sobald es wieder
+geht, eine Entwarnung. Auch wenn die Störung die Übergabe an den nächsten
+Lauf überdauert, kommt nichts doppelt — die Notiz steht in `state.json`.
+Nach jedem Fehlschlag wird der Takt verdoppelt (gedeckelt bei 15 Minuten).
+Bricht die Verbindung schon beim Anmelden ab, versucht es der Bot nach 5 und
+nach 15 Sekunden erneut, bevor der Durchlauf als gescheitert gilt.
 
-Eine einzelne Störung beendet den Lauf **nicht**. Nach jedem Fehlschlag wird
-der Takt verdoppelt (gedeckelt bei 15 Minuten); erst nach sechs Fehlschlägen in
-Folge gibt der Lauf auf. Eine halbstündige WebUntis-Wartung kostet damit drei
-Fehlversuche statt des ganzen 5,5-Stunden-Platzes.
+Bis 2.13 gab ein Lauf nach sechs Fehlschlägen auf. Am 21.12. war WebUntis von
+GitHub aus zwei Stunden nicht zu erreichen — von anderswo aus schon —, der
+Lauf gab auf, ohne Nachfolger, und die Kette stand, bis der Zeitplaner
+einsprang.
+
+**Ein Lauf scheitert** → der Workflow schickt eine Telegram-Meldung mit Link
+zum fehlgeschlagenen Lauf. Das greift bei dem, was ein Mensch beheben muss
+(abgelehnte Zugangsdaten, gesperrter Bot), bei einer übersehenen Ausnahme
+außerhalb der Prüfschleife und beim Timeout.
 
 **Es läuft gar nichts mehr** → der Wachhund (`watchdog.yml`) sieht nach, ob
 gerade ein Lauf **läuft oder wartet** — geplant zweimal pro Stunde, tatsächlich
@@ -581,13 +592,15 @@ vollständig bleibt:
 | WebUntis-Aufrufe hängen nicht unbegrenzt | `test_enforce_network_timeout_setzt_grenze` |
 | Parallelkurse verschmelzen nicht zu einer falschen Meldung | `test_entry_trennt_parallelkurse_desselben_fachs` |
 | `split()` zerreißt die HTML-Auszeichnung nicht | `test_split_zerreisst_die_auszeichnung_nicht` |
-| ein Dauerausfall endet mit Exit 1 (sonst käme keine Störmeldung) | `test_watch_bricht_nach_failure_limit_ab` |
+| eine Störung beendet den Lauf nicht — er probiert bis zu seinem Ende weiter | `test_watch_gibt_bei_einer_stoerung_nicht_auf` |
 | jeder `run`-Block der Workflows ist gültige Shell | `test_workflow_shell_ist_syntaktisch_gueltig` |
 | eine abgerissene Laufkette wird erkannt und neu angeworfen | `test_wachhund_erkennt_den_vorfall_vom_05_10` |
 | eine eben beendete Testnachricht ist kein Lebenszeichen der Kette | `test_wachhund_testnachricht_ist_kein_lebenszeichen` |
 | ein Dauerfehler löst keine Meldungsflut aus | `test_wachhund_wartet_nach_fehlschlag` |
 | ein zu kurzer Lauf meldet keinen Nachfolger an (keine Sturmschleife) | `test_watch_meldet_nachfolger_erst_nach_mindestlaufzeit` |
-| ein Lauf in einer Störung reicht sie nicht an einen Nachfolger weiter | `test_watch_meldet_nach_fehlschlag_keinen_nachfolger` |
+| auch ein Lauf in einer Störung meldet seinen Nachfolger an — die Kette reißt nicht ab | `test_watch_haelt_die_kette_auch_in_einer_stoerung` |
+| eine Störung wird einmal gemeldet, auch über die Übergabe an den Nachfolger hinweg | `test_stoerung_wird_auch_ueber_die_uebergabe_nur_einmal_gemeldet` |
+| eine scheiternde Störungsmeldung stört die Überwachung nie | `test_stoerungsmelder_stoert_die_ueberwachung_nie` |
 | eine gescheiterte Anmeldung stört die Überwachung nicht | `test_watch_anmeldefehler_stoert_die_ueberwachung_nicht` |
 | ohne GitHub-Zugang wird trotzdem überwacht, nur ohne Nachfolger | `test_main_watch_kette_ohne_github_zugang_ueberwacht_trotzdem` |
 | nur die Überwachung meldet einen Nachfolger an, keine Testnachricht | `test_nur_die_ueberwachung_meldet_einen_nachfolger_an` |

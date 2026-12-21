@@ -64,7 +64,7 @@ log = logging.getLogger("untisbot")
 BASE_DIR = Path(__file__).resolve().parent
 STATE_FILE = BASE_DIR / "state.json"
 
-VERSION = "2.13.0"
+VERSION = "2.14.0"
 
 #: Aussagekraeftiger User-Agent -- manche WebUntis-Instanzen verlangen einen.
 USER_AGENT = f"untisbot/{VERSION} (privates Stundenplan-Tool)"
@@ -461,6 +461,19 @@ def normalise(period: Any,
     )
 
 
+#: Bricht die Verbindung schon beim Anmelden ab, wird nach so vielen
+#: Sekunden erneut versucht -- erst danach gilt der Durchlauf als
+#: gescheitert. Am 21.12. brachen von GitHub aus zwei Stunden lang einzelne
+#: Verbindungen ab ("Connection reset", "SSL EOF"), der naechste Versuch
+#: ging oft wieder durch. Ohne Wiederholung kostete jeder Abbruch einen
+#: ganzen Takt, und sechs davon in Folge beendeten den Lauf.
+VERBINDUNGSPAUSEN = (5, 15)
+
+#: Nur diese Fehler sind ein Abbruch der Leitung, den ein zweiter Versuch
+#: heilen kann. Eine abgelehnte Anmeldung oder eine Fehlerantwort des
+#: Servers wird nicht wiederholt -- die waere beim zweiten Mal dieselbe.
+VERBINDUNGSFEHLER = (requests.ConnectionError, requests.Timeout)
+
 #: Prozessweiter Cache fuer Untis.timegrid(), Schluessel (Server, Schule).
 #: Siehe Docstring dort -- das Raster ist ueber ein Schuljahr praktisch
 #: konstant, ein neuer GitHub-Actions-Lauf startet ohnehin frisch.
@@ -494,19 +507,25 @@ class Untis:
             password=self.cfg.untis_password,
             useragent=USER_AGENT,
         )
-        try:
-            self._session.login()
-        except Exception as exc:
-            name = type(exc).__name__
-            if "Credential" in name or "Auth" in name:
-                raise AuthError(
-                    f"Anmeldung abgelehnt ({exc}).\n"
-                    "  Pruefe WEBUNTIS_USERNAME, WEBUNTIS_PASSWORD und "
-                    "WEBUNTIS_SCHOOL."
-                ) from exc
-            raise UntisError(
-                f"Verbindung zu {self.cfg.untis_server} fehlgeschlagen: {exc}"
-            ) from exc
+        for pause in (*VERBINDUNGSPAUSEN, None):
+            try:
+                self._session.login()
+                break
+            except Exception as exc:
+                name = type(exc).__name__
+                if "Credential" in name or "Auth" in name:
+                    raise AuthError(
+                        f"Anmeldung abgelehnt ({exc}).\n"
+                        "  Pruefe WEBUNTIS_USERNAME, WEBUNTIS_PASSWORD und "
+                        "WEBUNTIS_SCHOOL."
+                    ) from exc
+                if pause is None or not isinstance(exc, VERBINDUNGSFEHLER):
+                    raise UntisError(
+                        f"Verbindung zu {self.cfg.untis_server} fehlgeschlagen: {exc}"
+                    ) from exc
+                log.info("Verbindung zu WebUntis abgebrochen (%s) -- neuer "
+                         "Versuch in %d s", name, pause)
+                time.sleep(pause)
 
         log.info("Bei WebUntis angemeldet (%s / %s)",
                  self.cfg.untis_server, self.cfg.untis_school)
@@ -2137,6 +2156,10 @@ class State:
     #: nicht im Speicher des Laufs: Bei der Uebergabe an den Nachfolger kaeme
     #: sie sonst ein zweites Mal.
     vorschau: str = ""
+    #: Beginn (ISO) einer Stoerung, die schon gemeldet ist -- leer, solange
+    #: alles laeuft. Aus demselben Grund hier wie vorschau: Der Nachfolger
+    #: soll sie nicht noch einmal melden, aber entwarnen koennen.
+    stoerung: str = ""
 
 
 #: Nach so vielen ungewoehnlichen Durchlaeufen in Folge wird die Lage auch
@@ -2335,7 +2358,8 @@ def load_state(path: Path = STATE_FILE, schluessel: str = "") -> State:
 
     log.info("Zustand geladen: %d Stunden (%s)", len(lessons), raw.get("saved_at", "?"))
     return State(True, tuple(lessons), window, raw.get("saved_at", ""),
-                 str(raw.get("pending") or ""), str(raw.get("vorschau") or ""))
+                 str(raw.get("pending") or ""), str(raw.get("vorschau") or ""),
+                 str(raw.get("stoerung") or ""))
 
 
 def read_saved_at(path: Path = STATE_FILE) -> str:
@@ -2382,7 +2406,8 @@ def describe_age(saved_at: str, now: dt.datetime) -> str:
 
 def save_state(lessons: Sequence[Lesson], win: tuple[dt.date, dt.date],
                path: Path = STATE_FILE, pending: str = "",
-               vorschau: str | None = None, schluessel: str = "") -> bool:
+               vorschau: str | None = None, schluessel: str = "",
+               stoerung: str | None = None) -> bool:
     """Speichert den Zustand atomar. Gibt True zurueck, wenn geschrieben wurde.
 
     Unveraenderte Zustaende werden NICHT neu geschrieben. Das ist im
@@ -2392,8 +2417,9 @@ def save_state(lessons: Sequence[Lesson], win: tuple[dt.date, dt.date],
     nichts geaendert hat. Verschluesselt erst recht: Derselbe Inhalt ergibt
     jedes Mal einen anderen Block, ein Vergleich der Dateien griffe nie.
 
-    vorschau=None behaelt den gespeicherten Wert -- check_once weiss nichts
-    von der Abendvorschau und soll ihre Notiz nicht loeschen.
+    vorschau=None und stoerung=None behalten den gespeicherten Wert --
+    check_once weiss nichts von Abendvorschau und Stoerungsmeldung und soll
+    ihre Notizen nicht loeschen.
     """
     window = {"from": f"{win[0]:%Y-%m-%d}", "to": f"{win[1]:%Y-%m-%d}"}
 
@@ -2414,6 +2440,8 @@ def save_state(lessons: Sequence[Lesson], win: tuple[dt.date, dt.date],
         old = {}
     if vorschau is None:
         vorschau = str(old.get("vorschau") or "")
+    if stoerung is None:
+        stoerung = str(old.get("stoerung") or "")
 
     # Der Inhalt allein reicht nicht: Liegt die Datei noch im Klartext und
     # gibt es jetzt einen Schluessel, muss sie neu geschrieben werden --
@@ -2423,7 +2451,8 @@ def save_state(lessons: Sequence[Lesson], win: tuple[dt.date, dt.date],
             and old.get("window") == window
             and old.get("lessons") == payload_lessons
             and str(old.get("pending") or "") == pending
-            and str(old.get("vorschau") or "") == vorschau):
+            and str(old.get("vorschau") or "") == vorschau
+            and str(old.get("stoerung") or "") == stoerung):
         log.debug("Zustand unveraendert -- nicht neu geschrieben")
         return False
 
@@ -2433,6 +2462,7 @@ def save_state(lessons: Sequence[Lesson], win: tuple[dt.date, dt.date],
         "window": window,
         "pending": pending,
         "vorschau": vorschau,
+        "stoerung": stoerung,
         "lessons": payload_lessons,
     }
     _zustand_schreiben(path, payload, schluessel)
@@ -2657,16 +2687,21 @@ def kette_anmelden(zugang: GitHubZugang) -> str:
     return zweig
 
 
-def nachfolger_faellig(laufzeit: float, fehlgeschlagen: bool) -> bool:
+def nachfolger_faellig(laufzeit: float) -> bool:
     """Darf die Ueberwachung nach diesem Durchlauf ihren Nachfolger anmelden?
 
-    Erst nach NACHFOLGER_MINDESTLAUFZEIT (Sturmschutz, siehe dort) -- und
-    nie direkt nach einem Fehlschlag: Ein Lauf, der gerade in einer
-    Stoerung steckt, soll sie nicht an einen Nachfolger weiterreichen.
-    Bricht er an ihr ab, uebernimmt der Wachhund, mit Pause. Im Normalfall
-    faellt die Anmeldung damit auf den ersten Durchlauf nach Minute 20.
+    Erst nach NACHFOLGER_MINDESTLAUFZEIT (Sturmschutz, siehe dort). Die
+    Anmeldung faellt damit auf den ersten Durchlauf ab Minute 20.
+
+    Auch mitten in einer Stoerung. Bis 2.13 wartete der Lauf dann auf den
+    naechsten gelungenen Durchlauf -- damals brach er nach sechs
+    Fehlschlaegen ab, und ein Nachfolger haette nur dieselbe Stoerung samt
+    Meldung geerbt. Am 21.12. kam der gelungene Durchlauf nicht mehr: Der
+    Lauf gab auf, kein Nachfolger wartete, die Kette stand. Seit 2.14 gibt
+    ein Lauf bei einer Stoerung nicht mehr auf (siehe Stoerungsmelder), und
+    der Nachfolger soll genau das: weiterprobieren.
     """
-    return laufzeit >= NACHFOLGER_MINDESTLAUFZEIT and not fehlgeschlagen
+    return laufzeit >= NACHFOLGER_MINDESTLAUFZEIT
 
 
 def nachfolger_anmelden(anmelden: Callable[[], str], laufzeit: float) -> bool:
@@ -3267,18 +3302,16 @@ class Postfach:
 
 OK, FAILED, IDLE = "ok", "failed", "idle"
 
-#: So viele Fehlschlaege in Folge beenden einen watch-Lauf mit Exit 1.
+#: Ab so vielen Fehlschlaegen in Folge ist es eine Stoerung, und die wird
+#: gemeldet -- einmal, siehe Stoerungsmelder. Im Takt der Schulzeit ist
+#: das nach knapp einer Stunde, nachts nach drei.
 #:
-#: Frueher standen hier drei. Seit ein Lauf 5,5 Stunden dauert, ist das zu
-#: wenig: Aufgeben kostet nicht diesen einen Durchlauf, sondern den ganzen
-#: Platz in der Laufkette -- und bis die naechste TATSAECHLICHE
-#: Cron-Ausloesung ankommt (gemessen rund 10 von 48), vergehen Stunden. Eine
-#: zwanzigminuetige WebUntis-Wartung kostete so mehr Ueberwachung als die
-#: Wartung selbst. Weiterprobieren heilt sich dagegen von selbst.
-#:
-#: Der Exit 1 bleibt trotzdem erhalten: Er ist es, was den Schritt
-#: "Stoerung melden" im Workflow ausloest (if: failure()). Ohne ihn gaebe es
-#: bei einem echten Dauerausfall gar keine Meldung mehr.
+#: Bis 2.13 beendete diese Zahl den Lauf mit Exit 1, damit der Schritt
+#: "Stoerung melden" im Workflow ausloest. Am 21.12. kostete das die ganze
+#: Kette: WebUntis war von GitHub aus zwei Stunden nicht zu erreichen, der
+#: Lauf gab auf, ohne Nachfolger, und bis der Zeitplaner einsprang, lief
+#: nichts mehr. Jetzt meldet der Bot die Stoerung selbst und probiert
+#: weiter; Exit 1 gibt es nur noch, wenn ein Mensch eingreifen muss (fatal).
 FAILURE_LIMIT = 6
 
 #: Obergrenze fuer den nach Fehlschlaegen gestreckten Takt. Einen Server,
@@ -3300,6 +3333,112 @@ def failure_interval(takt: int, failures: int,
     # Der Exponent wird gedeckelt, sonst rechnet Python bei einem langen
     # Ausfall mit sinnlos grossen Zahlen, bevor min() sie wieder wegwirft.
     return max(takt, min(takt * 2 ** min(failures, 8), cap))
+
+
+def _zeit_text(zeit: dt.datetime, jetzt: dt.datetime) -> str:
+    """'10:54 Uhr', an einem anderen Tag '20.12., 22:10 Uhr'."""
+    if zeit.date() == jetzt.date():
+        return f"{zeit:%H:%M} Uhr"
+    return f"{zeit:%d.%m., %H:%M} Uhr"
+
+
+def stoerungstext(seit: dt.datetime, meldung: str, jetzt: dt.datetime) -> str:
+    """Die Meldung, wenn eine Stoerung anhaelt. Rein."""
+    zeilen = ["<b>⚠️ untisbot: Stundenplan gerade nicht abrufbar</b>", "",
+              f"Seit {_zeit_text(seit, jetzt)} klappt keine Abfrage. Ich "
+              "versuche es weiter und melde mich, sobald es wieder geht. Bis "
+              "dahin kommen keine Änderungsmeldungen."]
+    if meldung:
+        zeilen += ["", f"<i>{esc(meldung.splitlines()[0][:300])}</i>"]
+    return "\n".join(zeilen)
+
+
+def entwarnungstext(seit: dt.datetime | None, jetzt: dt.datetime) -> str:
+    """Die Meldung, wenn es nach einer gemeldeten Stoerung wieder geht. Rein."""
+    zeilen = ["<b>✅ untisbot läuft wieder</b>", ""]
+    if seit:
+        zeilen.append(f"Die Störung dauerte von {_zeit_text(seit, jetzt)} bis "
+                      f"{jetzt:%H:%M} Uhr.")
+    zeilen.append("Änderungen aus dieser Zeit sind nachgeholt.")
+    return "\n".join(zeilen)
+
+
+class Stoerungsmelder:
+    """Meldet eine anhaltende Stoerung genau einmal -- und entwarnt danach.
+
+    "Einmal" gilt ueber die Uebergabe hinweg: Die Notiz steht in state.json
+    (State.stoerung), ein Nachfolger in derselben Stoerung schweigt also,
+    entwarnt aber, sobald es bei ihm wieder geht. Ohne Notiz -- etwa beim
+    allerersten Lauf, wenn es noch keinen Zustand gibt -- haelt der Speicher
+    des Laufs die Meldung wenigstens bei einer je Lauf.
+
+    Wirft nie: Die Meldung ist Nebensache neben der Ueberwachung. Klappt
+    sie nicht, versucht es der naechste Fehlschlag erneut.
+    """
+
+    def __init__(self, cfg: Config, state_path: Path = STATE_FILE) -> None:
+        self.cfg = cfg
+        self.state_path = state_path
+        self.fehlschlaege = 0
+        self.seit: dt.datetime | None = None   # erster Fehlschlag der Serie
+        self.gemeldet = False
+        self.notiz_gelesen = False
+
+    def fehlschlag(self, meldung: str) -> None:
+        jetzt = now_local(self.cfg.timezone)
+        self.fehlschlaege += 1
+        self.seit = self.seit or jetzt
+        if self.gemeldet or self.fehlschlaege < FAILURE_LIMIT:
+            return
+        try:
+            if self._notiz():
+                self.gemeldet = True           # der Vorgaenger hat gemeldet
+                return
+            send(self.cfg, stoerungstext(self.seit, meldung, jetzt))
+            self.gemeldet = True
+            log.warning("Stoerung gemeldet (%d Fehlschlaege in Folge)",
+                        self.fehlschlaege)
+            self._notieren(self.seit.isoformat(timespec="minutes"))
+        except Exception as exc:
+            log.warning("Stoerungsmeldung nicht verschickt (%s) -- der "
+                        "naechste Fehlschlag versucht es erneut",
+                        str(exc).splitlines()[0])
+
+    def erfolg(self) -> None:
+        # Gelesen wird nur, wo eine Notiz stehen kann: nach einer
+        # Fehlerserie und beim ersten Durchlauf -- dann vom Vorgaenger.
+        nachsehen = self.fehlschlaege > 0 or not self.notiz_gelesen
+        seit, gemeldet = self.seit, self.gemeldet
+        self.fehlschlaege, self.seit, self.gemeldet = 0, None, False
+        if not nachsehen:
+            return
+        self.notiz_gelesen = True
+        try:
+            notiz = self._notiz()
+            if not (notiz or gemeldet):
+                return
+            if notiz:
+                try:
+                    seit = dt.datetime.fromisoformat(notiz)
+                except ValueError:
+                    pass
+            send(self.cfg, entwarnungstext(seit, now_local(self.cfg.timezone)))
+            log.info("Entwarnung verschickt")
+            if notiz:
+                self._notieren("")
+        except Exception as exc:
+            log.warning("Entwarnung nicht verschickt (%s)",
+                        str(exc).splitlines()[0])
+
+    def _notiz(self) -> str:
+        return load_state(self.state_path, self.cfg.state_key).stoerung
+
+    def _notieren(self, wert: str) -> None:
+        zustand = load_state(self.state_path, self.cfg.state_key)
+        if zustand.exists and zustand.window and save_state(
+                zustand.lessons, zustand.window, self.state_path,
+                zustand.pending, schluessel=self.cfg.state_key, stoerung=wert):
+            commit_state(self.state_path)
 
 
 @dataclass
@@ -3462,7 +3601,8 @@ def watch(cfg: Config, minutes: int, interval: int,
           sleeper: Callable[[float], None] = time.sleep,
           clock: Callable[[], float] = time.monotonic,
           anmelden: Callable[[], str] | None = None,
-          bericht: Laufbericht | None = None) -> int:
+          bericht: Laufbericht | None = None,
+          melder: Stoerungsmelder | None = None) -> int:
     """Prueft ueber einen laengeren Zeitraum in festem Takt.
 
     Der Grund fuer diese Schleife: GitHubs Zeitplaner haelt kurze
@@ -3475,9 +3615,11 @@ def watch(cfg: Config, minutes: int, interval: int,
     siehe interval_for(). Ohne den Wert bleibt der Takt konstant, genau
     wie zuvor.
 
-    Fehlschlaege strecken den Takt zusaetzlich (failure_interval) und
-    beenden den Lauf erst nach FAILURE_LIMIT Versuchen in Folge. Dort steht,
-    warum spaetes Aufgeben hier das kleinere Uebel ist.
+    Fehlschlaege strecken den Takt zusaetzlich (failure_interval). Beendet
+    wird der Lauf von ihnen nicht: Haelt eine Stoerung an, meldet der
+    Stoerungsmelder sie einmal und entwarnt danach, und der Lauf probiert
+    bis zu seinem Ende weiter. Nur ein fataler Fehler -- einer, den ein
+    Mensch beheben muss -- beendet ihn mit Exit 1.
 
     Mit anmelden meldet der Lauf unterwegs einmal seinen Nachfolger an
     (nachfolger_faellig, nachfolger_anmelden). Nach jedem gelungenen
@@ -3492,6 +3634,7 @@ def watch(cfg: Config, minutes: int, interval: int,
     consecutive_failures = 0
     angemeldet = anmelden is None        # ohne Kette nichts anzumelden
     vorschau_erledigt = ""
+    melder = melder or Stoerungsmelder(cfg)
     if bericht is not None:
         bericht.beginn = now_local(cfg.timezone)
 
@@ -3521,32 +3664,29 @@ def watch(cfg: Config, minutes: int, interval: int,
             # Vorschau scheiterte am selben Abruf.
             vorschau_erledigt = abendvorschau(cfg, vorschau_erledigt)
 
-        if result.status == FAILED:
-            consecutive_failures += 1
-            log.warning("Durchlauf %d fehlgeschlagen (%d in Folge): %s",
-                        run, consecutive_failures, result.message)
-        else:
-            consecutive_failures = 0
-
         if result.fatal:
             print(f"\nAbbruch -- das muss ein Mensch beheben:\n{result.message}",
                   file=sys.stderr)
             return 1
 
-        if consecutive_failures >= FAILURE_LIMIT:
-            print(f"\n{consecutive_failures} Durchlaeufe in Folge "
-                  f"fehlgeschlagen:\n{result.message}", file=sys.stderr)
-            return 1
+        if result.status == FAILED:
+            consecutive_failures += 1
+            log.warning("Durchlauf %d fehlgeschlagen (%d in Folge): %s",
+                        run, consecutive_failures, result.message)
+            melder.fehlschlag(result.message)
+        else:
+            consecutive_failures = 0
+            melder.erfolg()
 
         laufzeit = clock() - beginn
-        if not angemeldet and nachfolger_faellig(laufzeit, result.status == FAILED):
+        if not angemeldet and nachfolger_faellig(laufzeit):
             angemeldet = nachfolger_anmelden(anmelden, laufzeit)
 
         takt = (interval if night_interval is None else
                 interval_for(now_local(cfg.timezone), interval, night_interval))
-        # Nach einem Fehlschlag langsamer fragen statt aufzugeben -- siehe
-        # FAILURE_LIMIT. Haelt die Ueberwachung ueber eine kurze Stoerung
-        # hinweg am Leben, ohne einen ohnehin kaputten Server zu bombardieren.
+        # Nach einem Fehlschlag langsamer fragen: Haelt die Ueberwachung
+        # ueber eine Stoerung hinweg am Leben, ohne einen ohnehin kaputten
+        # Server zu bombardieren.
         takt = failure_interval(takt, consecutive_failures)
 
         remaining = deadline - clock()
@@ -3733,7 +3873,7 @@ def diagnose_lines(cfg: Config, state_path: Path = STATE_FILE) -> list[str]:
         abgedreht hat -- endet der Lauf als NothingToDo: gruen, ohne
         Fehlermail, ohne Meldung, ohne neu geschriebenen Zustand. Von aussen
         ist das von Ferien nicht zu unterscheiden. Jeder andere Ausfall
-        endet mit Exit 1 und damit in einer roten Action, dieser eine nicht.
+        loest eine Stoerungsmeldung aus, dieser eine nicht.
       * Wie alt ist der gespeicherte Zustand? Erst zusammen mit der
         Stundenzahl wird der Unterschied sichtbar: 0 Stunden waehrend der
         Ferien ist normal, 0 Stunden neben einem tagealten Zustand mitten
