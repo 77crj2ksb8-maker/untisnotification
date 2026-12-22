@@ -136,6 +136,8 @@ jobs:
           # sie ab, "ja" beim zweiten Wert schickt sie nur bei Abweichungen.
           UNTISBOT_ABENDVORSCHAU: "18:00"
           UNTISBOT_ABENDVORSCHAU_NUR_AENDERUNGEN: "nein"
+          # In den Ferien kaum noch fragen; "aus" behaelt den normalen Takt.
+          UNTISBOT_FERIENPAUSE: "ja"
         run: |
           case "${{ github.event.inputs.modus }}" in
             selftest)

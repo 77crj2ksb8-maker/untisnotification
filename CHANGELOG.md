@@ -9,6 +9,22 @@ auch die Mutationsproben, die Messreihen und die Begründungen, warum etwas
 über „Use this template" entsteht, beginnt mit einem einzigen Commit und hat
 diese Historie nicht.
 
+## 2.15.0 — 2026-12-22
+
+**Der Bot erreicht WebUntis wieder, und in den Ferien pausiert er.** Seit dem
+21.12. verwirft der WebUntis-Server von GitHub aus die ersten Verbindungen
+beim TLS-Handschlag. 2.14 versuchte es dreimal: Die ersten beiden Versuche
+scheiterten in 48 von 48 Fällen, der dritte in 35. Gemessen auf GitHub-Runnern
+kam mit mehr Geduld immer eine Verbindung durch (18 von 18, spätestens beim
+13. Versuch nach 29 Sekunden), und einmal offen hielt sie. Adresse und
+TLS-Version machten keinen Unterschied. Jetzt klopft der Bot alle zwei Sekunden
+an, höchstens eine Minute.
+
+In den Ferien fragt nur noch der erste Durchlauf eines Laufs WebUntis. Kette,
+Lebenszeichen und Befehle laufen weiter, `/status` nennt die Pause, und am
+letzten freien Tag endet sie von selbst. Ohne Ferienliste gilt eine Woche ohne
+Stunden als Ferien. Abschaltbar mit `UNTISBOT_FERIENPAUSE=aus`.
+
 ## 2.14.0 — 2026-12-21
 
 **Eine WebUntis-Störung legt die Kette nicht mehr lahm.** Am 21.12. brachen

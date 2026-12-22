@@ -43,6 +43,9 @@ Montag, 14.09. (heute)
 * **Abendvorschau** — an jedem Abend vor einem Schultag um 18 Uhr der Plan für
   morgen, sonntags die ganze Woche. Auf Wunsch nur, wenn etwas vom Normalen
   abweicht.
+* **Ferienpause** — in den Ferien fragt der Bot WebUntis nur noch alle paar
+  Stunden statt alle fünf Minuten und schickt keine Abendvorschau. Am letzten
+  freien Tag wacht er von selbst auf. Befehle beantwortet er durchgehend.
 * **`/status`** — wann der Bot zuletzt bei WebUntis nachgesehen hat, wann als
   Nächstes, ob der Nachfolger angemeldet ist. Ob der Bot lebt, sieht man so, ohne GitHub zu
   öffnen.
@@ -144,8 +147,8 @@ Optional sind `WEBUNTIS_KLASSE` — siehe [Einstellungen](#einstellungen) —,
 `UNTISBOT_STATE_KEY`, falls `state.json` mit einem eigenen Schlüssel statt dem
 Bot-Token verschlüsselt werden soll.
 
-`LOOKAHEAD_DAYS`, `TIMEZONE` und die beiden `UNTISBOT_ABENDVORSCHAU`-Werte
-gehören **nicht** hierher. Der Workflow setzt sie direkt als Umgebungsvariable, und die gewinnt immer gegen ein Secret
+`LOOKAHEAD_DAYS`, `TIMEZONE`, `UNTISBOT_FERIENPAUSE` und die beiden
+`UNTISBOT_ABENDVORSCHAU`-Werte gehören **nicht** hierher. Der Workflow setzt sie direkt als Umgebungsvariable, und die gewinnt immer gegen ein Secret
 gleichen Namens — ein Secret dafür bliebe also wirkungslos. Wer die Werte
 ändern will, ändert sie in `.github/workflows/check-timetable.yml`.
 
@@ -259,6 +262,7 @@ Secrets also nie.
 | `UNTISBOT_PING_URL` | optional | Adresse für das [Lebenszeichen](#drittens-freiwillig-ein-aufpasser-außerhalb-von-github), nur `https://`. Ein Tippfehler schaltet nur das Lebenszeichen ab, nie den Bot |
 | `UNTISBOT_ABENDVORSCHAU` | optional | Uhrzeit der Abendvorschau, Standard `18:00`; `aus` schaltet sie ab. Ein Tippfehler schaltet nur die Vorschau ab |
 | `UNTISBOT_ABENDVORSCHAU_NUR_AENDERUNGEN` | optional | `ja`: die Vorschau nur, wenn am nächsten Tag (sonntags: in der Woche) etwas ausfällt oder geändert ist |
+| `UNTISBOT_FERIENPAUSE` | optional | `aus`: auch in den Ferien im normalen Takt fragen |
 | `UNTISBOT_STATE_KEY` | optional | Schlüssel für `state.json`. Ohne Angabe der Bot-Token, `aus` speichert unverschlüsselt — siehe [Datenschutz](#datenschutz-statejson-und-das-lauf-log) |
 
 `WEBUNTIS_KLASSE` greift **nur**, wenn der persönliche Stundenplan gar nicht
@@ -295,6 +299,7 @@ WEBUNTIS_PASSWORD=
 #UNTISBOT_PING_URL=
 #UNTISBOT_ABENDVORSCHAU=18:00
 #UNTISBOT_ABENDVORSCHAU_NUR_AENDERUNGEN=nein
+#UNTISBOT_FERIENPAUSE=ja
 #UNTISBOT_STATE_KEY=
 ```
 
@@ -358,6 +363,12 @@ Fünfminutentakt zu fragen wäre sinnlose Last: Jede Abfrage ist eine
 vollständige WebUntis-Anmeldung. Verpasst wird dabei nichts — was um 2 Uhr
 nachts eingetragen wird, steht spätestens eine halbe Stunde später im Chat.
 
+In den Ferien setzt der Bot aus: Nur der erste Durchlauf jedes Laufs fragt
+WebUntis, also etwa alle fünf Stunden. Die Ferien kennt er aus WebUntis; gibt
+eine Schule die Liste nicht heraus, gilt eine Woche ganz ohne Stunden als
+Ferien. Der Lauf selbst bleibt so lang wie immer, denn an ihm hängen Kette,
+Lebenszeichen und Befehle.
+
 Die Pausen zwischen zwei Prüfungen verschläft der Bot nicht: Er hält eine
 Anfrage an Telegram offen (Long-Polling) und beantwortet Befehle und Knöpfe,
 sobald sie eintreffen — nach Sekunden. Nur während einer laufenden Prüfung
@@ -386,8 +397,10 @@ nachts drei) kommt „Stundenplan gerade nicht abrufbar", und sobald es wieder
 geht, eine Entwarnung. Auch wenn die Störung die Übergabe an den nächsten
 Lauf überdauert, kommt nichts doppelt — die Notiz steht in `state.json`.
 Nach jedem Fehlschlag wird der Takt verdoppelt (gedeckelt bei 15 Minuten).
-Bricht die Verbindung schon beim Anmelden ab, versucht es der Bot nach 5 und
-nach 15 Sekunden erneut, bevor der Durchlauf als gescheitert gilt.
+Bricht die Verbindung schon beim Anmelden ab, klopft der Bot alle zwei
+Sekunden neu an, höchstens eine Minute lang. Das ist kein Randfall: Seit dem
+21.12.2026 verwirft der WebUntis-Server von GitHub aus meist die ersten
+Verbindungen, gemessen bis zu zwölf in Folge; danach hält sie.
 
 Bis 2.13 gab ein Lauf nach sechs Fehlschlägen auf. Am 21.12. war WebUntis von
 GitHub aus zwei Stunden nicht zu erreichen — von anderswo aus schon —, der
@@ -600,6 +613,9 @@ vollständig bleibt:
 | ein zu kurzer Lauf meldet keinen Nachfolger an (keine Sturmschleife) | `test_watch_meldet_nachfolger_erst_nach_mindestlaufzeit` |
 | auch ein Lauf in einer Störung meldet seinen Nachfolger an — die Kette reißt nicht ab | `test_watch_haelt_die_kette_auch_in_einer_stoerung` |
 | eine Störung wird einmal gemeldet, auch über die Übergabe an den Nachfolger hinweg | `test_stoerung_wird_auch_ueber_die_uebergabe_nur_einmal_gemeldet` |
+| beim Anmelden wird geduldig angeklopft, nicht nach drei Versuchen aufgegeben | `test_anmeldung_klopft_geduldig_an` |
+| die Ferienpause hält Kette und Lebenszeichen am Leben | `test_watch_haelt_in_den_ferien_die_kette_am_leben` |
+| am letzten Ferientag wacht der Bot von selbst auf | `test_watch_wacht_am_letzten_ferientag_von_selbst_auf` |
 | eine scheiternde Störungsmeldung stört die Überwachung nie | `test_stoerungsmelder_stoert_die_ueberwachung_nie` |
 | eine gescheiterte Anmeldung stört die Überwachung nicht | `test_watch_anmeldefehler_stoert_die_ueberwachung_nicht` |
 | ohne GitHub-Zugang wird trotzdem überwacht, nur ohne Nachfolger | `test_main_watch_kette_ohne_github_zugang_ueberwacht_trotzdem` |
