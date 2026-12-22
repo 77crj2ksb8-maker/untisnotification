@@ -12,11 +12,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rechner: [1, 2, 3]
+        pause: [1, 1.1, 2, 2.1, 4, 4.1]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
       - run: pip install -q requests
-      - run: python diagnose/probe.py
+      - run: python diagnose/probe.py ${{ matrix.pause }}
