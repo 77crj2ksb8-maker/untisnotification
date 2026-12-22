@@ -142,8 +142,10 @@ def _stoerungen_nur_im_protokoll(monkeypatch):
 @pytest.fixture(autouse=True)
 def _leerer_timegrid_cache():
     bot._TIMEGRID_CACHE.clear()
+    bot._FERIEN_CACHE.clear()
     yield
     bot._TIMEGRID_CACHE.clear()
+    bot._FERIEN_CACHE.clear()
 
 
 # ===========================================================================
@@ -393,7 +395,8 @@ def env(monkeypatch):
     """Saubere Umgebung: alle bekannten Variablen erst weg, dann die Basis."""
     for name in [*BASIS_ENV, "WEBUNTIS_KLASSE", "LOOKAHEAD_DAYS", "TIMEZONE",
                  "UNTISBOT_PING_URL", "UNTISBOT_STATE_KEY",
-                 "UNTISBOT_ABENDVORSCHAU", "UNTISBOT_ABENDVORSCHAU_NUR_AENDERUNGEN"]:
+                 "UNTISBOT_ABENDVORSCHAU", "UNTISBOT_ABENDVORSCHAU_NUR_AENDERUNGEN",
+                 "UNTISBOT_FERIENPAUSE"]:
         monkeypatch.delenv(name, raising=False)
     for name, value in BASIS_ENV.items():
         monkeypatch.setenv(name, value)
@@ -2790,6 +2793,10 @@ class FakeUntis:
         self.fehler = fehler
         self.timegrid_fehler = timegrid_fehler
         self.abrufe = []
+        self.ferienliste = ()
+
+    def ferien(self):
+        return self.ferienliste
 
     def __call__(self, _cfg):
         return self
@@ -3651,6 +3658,171 @@ def test_watch_ueberlebt_ein_kaputtes_lebenszeichen(cfg, monkeypatch):
 
 
 # ===========================================================================
+#  Ferienpause
+# ===========================================================================
+
+WEIHNACHTEN = bot.Ferien(dt.date(2026, 12, 24), dt.date(2027, 1, 6), "Weihnachtsferien")
+FEIERTAG = bot.Ferien(dt.date(2027, 5, 6), dt.date(2027, 5, 6), "Himmelfahrt")
+
+
+@pytest.mark.parametrize("tag,pause", [
+    ("2026-12-23", False), ("2026-12-24", True), ("2027-01-02", True),
+    ("2027-01-05", True),
+    ("2027-01-06", False),         # letzter freier Tag: morgen ist Schule
+    ("2027-01-07", False), ("2027-05-06", False)])
+def test_ferienpause(tag, pause):
+    grund = bot.ferienpause(dt.date.fromisoformat(tag), [WEIHNACHTEN, FEIERTAG])
+    assert grund == ("Weihnachtsferien bis 06.01." if pause else "")
+
+
+def test_ferienpause_zaehlt_ein_angehaengtes_wochenende_als_frei():
+    bis_freitag = bot.Ferien(dt.date(2026, 10, 26), dt.date(2026, 10, 30), "Herbst")
+    assert bot.ferienpause(dt.date(2026, 10, 30), [bis_freitag])
+    assert not bot.ferienpause(dt.date(2026, 11, 1), [bis_freitag])   # Sonntag
+
+
+def test_ferienpause_ohne_ferienliste():
+    assert bot.ferienpause(dt.date(2026, 12, 28), [], leer=True)
+    assert not bot.ferienpause(dt.date(2026, 12, 28), [])
+
+
+def ferienlauf(monkeypatch, cfg, tag, ergebnis, minutes=330):
+    """Ein watch-Lauf an diesem Tag. -> (Abfragen, Lebenszeichen, Vorschauen,
+    Nachfolger, Laufbericht, Minuten)"""
+    uhr = Uhr()
+    z = {"abfragen": 0, "ping": 0, "vorschau": 0, "nachfolger": 0}
+    start = dt.datetime.fromisoformat(tag)
+
+    def zaehle(name, wert):
+        z[name] += 1
+        return wert() if callable(wert) else wert
+
+    monkeypatch.setattr(bot, "now_local",
+                        lambda _tz: start + dt.timedelta(seconds=uhr.jetzt))
+    monkeypatch.setattr(bot, "check_once", lambda _c: zaehle("abfragen", ergebnis))
+    monkeypatch.setattr(bot, "lebenszeichen", lambda _u: zaehle("ping", True))
+    monkeypatch.setattr(bot, "abendvorschau", lambda _c, e: zaehle("vorschau", e))
+    z["bericht"] = bot.Laufbericht()
+    z["code"] = bot.watch(cfg, minutes, 300, 1800, sleeper=uhr.schlafe, clock=uhr,
+                          anmelden=lambda: zaehle("nachfolger", "main"),
+                          bericht=z["bericht"])
+    z["minuten"] = uhr.jetzt / 60
+    return z
+
+
+def test_watch_haelt_in_den_ferien_die_kette_am_leben(cfg, monkeypatch):
+    """SICHERHEITSNETZ: Die Pause spart Abfragen, sie haelt den Bot nicht
+    an. Der Lauf dauert so lange wie sonst (ein kurzer reihte Lauf an Lauf),
+    meldet seinen Nachfolger an und gibt weiter Lebenszeichen -- sonst
+    schluege der Aufpasser in den Ferien Alarm.
+
+    Mutationstest: in watch statt auszusetzen den Takt auf FERIEN_ABFRAGE
+    strecken -> dieser Test muss rot werden.
+    """
+    z = ferienlauf(monkeypatch, cfg, "2026-12-28T08:00",
+                   bot.Result(bot.OK, ferien=(WEIHNACHTEN,)))
+    assert z["code"] == 0 and z["abfragen"] == 1 and z["vorschau"] == 1
+    assert z["minuten"] > 300 and z["nachfolger"] == 1 and z["ping"] > 30
+    assert z["bericht"].pause == "Weihnachtsferien bis 06.01."
+    assert z["bericht"].durchlaeufe == 1
+    assert z["bericht"].letzte == dt.datetime(2026, 12, 28, 8, 0)
+
+
+def test_watch_wacht_am_letzten_ferientag_von_selbst_auf(cfg, monkeypatch):
+    """SICHERHEITSNETZ: Mitten im Lauf wird es Mitternacht, und der letzte
+    freie Tag beginnt -- ab da wird wieder normal gefragt.
+
+    Mutationstest: in ferienpause die Bedingung mit "morgen" streichen
+    -> dieser Test muss rot werden.
+    """
+    z = ferienlauf(monkeypatch, cfg, "2027-01-05T22:00",
+                   bot.Result(bot.OK, ferien=(WEIHNACHTEN,)))
+    assert z["abfragen"] > 5 and z["bericht"].pause == ""
+
+
+def test_watch_pausiert_auch_ohne_ferienliste(cfg, monkeypatch):
+    z = ferienlauf(monkeypatch, cfg, "2026-12-28T08:00",
+                   bot.Result(bot.IDLE, leer=True))
+    assert z["abfragen"] == 1
+    z = ferienlauf(monkeypatch, cfg, "2026-12-28T08:00", bot.Result(bot.IDLE))
+    assert z["abfragen"] > 30
+
+
+def test_watch_fragt_in_einer_sehr_langen_pause_wieder_nach(cfg, monkeypatch):
+    z = ferienlauf(monkeypatch, cfg, "2026-12-28T00:00",
+                   bot.Result(bot.OK, ferien=(WEIHNACHTEN,)), minutes=24 * 60)
+    assert z["abfragen"] == 5                 # 0, 6, 12, 18 und 24 Uhr
+
+
+def test_watch_stoerung_in_den_ferien_ist_keine_pause(cfg, monkeypatch):
+    """Vor der ersten gelungenen Abfrage weiss der Lauf nichts von Ferien."""
+    z = ferienlauf(monkeypatch, cfg, "2026-12-28T08:00", bot.Result(bot.FAILED))
+    assert z["abfragen"] > 10 and z["ping"] == 0
+
+
+def test_watch_ferienpause_abschaltbar(cfg, monkeypatch):
+    ohne = dataclasses.replace(cfg, ferienpause=False)
+    z = ferienlauf(monkeypatch, ohne, "2026-12-28T08:00",
+                   bot.Result(bot.OK, ferien=(WEIHNACHTEN,)))
+    assert z["abfragen"] > 30
+
+
+def test_config_ferienpause(env):
+    assert Config.from_env().ferienpause is True
+    env.setenv("UNTISBOT_FERIENPAUSE", "Aus")
+    assert Config.from_env().ferienpause is False
+
+
+@pytest.mark.parametrize("stunden,tage,leer", [([], 7, True), ([], 3, False)])
+def test_check_meldet_eine_leere_woche(cfg, ablauf, monkeypatch, stunden, tage, leer):
+    """Mit kurzer Vorausschau ist schon ein Wochenende leer -- keine Ferien."""
+    untis = FakeUntis(fehler=bot.NothingToDo("nichts"))
+    untis.ferienliste = (WEIHNACHTEN,)
+    monkeypatch.setattr(bot, "Untis", untis)
+    kurz = dataclasses.replace(cfg, lookahead_days=tage)
+    ergebnis = bot.check_once(kurz, state_path=ablauf["pfad"])
+    assert ergebnis.leer is leer and ergebnis.ferien == (WEIHNACHTEN,)
+
+
+def test_check_gibt_die_ferienliste_immer_mit(cfg, ablauf, monkeypatch):
+    untis = FakeUntis([lesson()])
+    untis.ferienliste = (WEIHNACHTEN,)
+    monkeypatch.setattr(bot, "Untis", untis)
+    for _ in ("Erstlauf", "unveraendert"):
+        assert bot.check_once(cfg, state_path=ablauf["pfad"]).ferien == (WEIHNACHTEN,)
+    untis.lessons = [lesson(status=CANCELLED)]
+    ergebnis = bot.check_once(cfg, state_path=ablauf["pfad"])
+    assert ergebnis.changes == 1 and ergebnis.ferien == (WEIHNACHTEN,)
+
+
+def test_untis_ferien(cfg):
+    def eintrag(von, bis, name):
+        return types.SimpleNamespace(start=dt.datetime(*von), end=dt.datetime(*bis),
+                                     name=name)
+
+    abrufe = []
+    sitzung = FakeSession()
+    sitzung.holidays = lambda: abrufe.append(1) or [
+        eintrag((2027, 5, 6), (2027, 5, 6), "Himmelfahrt"),
+        eintrag((2026, 12, 24), (2027, 1, 6), "Weihnachtsferien")]
+    for _ in range(3):
+        assert untis_mit(cfg, sitzung).ferien() == (WEIHNACHTEN, FEIERTAG)
+    assert len(abrufe) == 1
+
+
+def test_untis_ferien_gesperrt_kippt_die_abfrage_nicht(cfg):
+    sitzung = FakeSession()          # kennt holidays() nicht: AttributeError
+    assert untis_mit(cfg, sitzung).ferien() == ()
+
+
+def test_statusbericht_in_der_ferienpause(cfg):
+    text = bot.statusbericht(bericht(pause="Weihnachtsferien bis 06.01."), cfg,
+                             dt.datetime(2026, 12, 28, 10, 0))
+    assert "Ferienpause: Weihnachtsferien bis 06.01." in text
+    assert "Nächste Abfrage" not in text
+
+
+# ===========================================================================
 #  Stoerungen: einmal melden, danach entwarnen
 # ===========================================================================
 
@@ -3846,25 +4018,40 @@ def anmeldung_mit(monkeypatch, *ausgaenge):
     return versuche, pausen
 
 
-def test_anmeldung_versucht_es_nach_einem_abbruch_erneut(cfg, monkeypatch):
-    """Am 21.12. brachen von GitHub aus zwei Stunden lang einzelne
-    Verbindungen ab; der naechste Versuch ging oft durch. Ohne Wiederholung
-    kostete jeder Abbruch einen ganzen Takt."""
-    abbruch = bot.requests.ConnectionError(
-        "('Connection aborted.', ConnectionResetError(104, 'Connection reset'))")
-    versuche, pausen = anmeldung_mit(monkeypatch, abbruch,
-                                     bot.requests.exceptions.SSLError("EOF"), None)
+def test_anmeldung_klopft_geduldig_an(cfg, monkeypatch):
+    """SICHERHEITSNETZ: Seit dem 21.12. verwirft der WebUntis-Server von
+    GitHub aus die ersten Verbindungen; gemessen kam die erste im
+    schlechtesten Fall beim 13. Versuch durch. Wer vorher aufgibt, findet
+    den Server fast nie -- 2.14 tat das nach dreien.
+
+    Mutationstest: VERBINDUNGSVERSUCHE auf 3 setzen -> dieser Test muss
+    rot werden.
+    """
+    reset = bot.requests.ConnectionError("Connection reset by peer")
+    eof = bot.requests.exceptions.SSLError("EOF")
+    versuche, pausen = anmeldung_mit(monkeypatch, *[reset, eof] * 6, None)
     with bot.Untis(cfg):
         pass
-    assert len(versuche) == 3 and pausen == list(bot.VERBINDUNGSPAUSEN)
+    assert len(versuche) == 13 and pausen == [bot.VERBINDUNGSPAUSE] * 12
 
 
-def test_anmeldung_gibt_nach_den_wiederholungen_auf(cfg, monkeypatch):
-    fehler = bot.requests.Timeout("zu langsam")
-    versuche, pausen = anmeldung_mit(monkeypatch, fehler, fehler, fehler)
+def test_anmeldung_gibt_irgendwann_auf(cfg, monkeypatch):
+    fehler = bot.requests.ConnectionError("reset")
+    versuche, _ = anmeldung_mit(monkeypatch, *[fehler] * 100)
     with pytest.raises(bot.UntisError, match=r"Verbindung zu .* fehlgeschlagen"):
         bot.Untis(cfg).__enter__()
-    assert len(versuche) == 3 and len(pausen) == 2
+    assert len(versuche) == bot.VERBINDUNGSVERSUCHE
+
+
+def test_anmeldung_haelt_die_frist_auch_bei_zeitueberschreitungen(cfg, monkeypatch):
+    """Ein Timeout dauert NETWORK_TIMEOUT Sekunden. Dreissig davon waeren
+    eine Viertelstunde, in der der Bot auf keinen Befehl antwortet."""
+    uhr = iter(range(0, 10_000, 30))
+    monkeypatch.setattr(bot.time, "monotonic", lambda: next(uhr))
+    versuche, _ = anmeldung_mit(monkeypatch, *[bot.requests.Timeout("lahm")] * 100)
+    with pytest.raises(bot.UntisError):
+        bot.Untis(cfg).__enter__()
+    assert len(versuche) == 2
 
 
 def test_anmeldung_wiederholt_keine_abgelehnte_anmeldung(cfg, monkeypatch):

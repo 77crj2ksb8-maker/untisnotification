@@ -64,7 +64,7 @@ log = logging.getLogger("untisbot")
 BASE_DIR = Path(__file__).resolve().parent
 STATE_FILE = BASE_DIR / "state.json"
 
-VERSION = "2.14.0"
+VERSION = "2.15.0"
 
 #: Aussagekraeftiger User-Agent -- manche WebUntis-Instanzen verlangen einen.
 USER_AGENT = f"untisbot/{VERSION} (privates Stundenplan-Tool)"
@@ -114,6 +114,8 @@ class Config:
     #: gebautes Config-Objekt -- etwa in einem Test -- nie von selbst sendet.
     abendvorschau: dt.time | None = None
     vorschau_nur_aenderungen: bool = False
+    #: In den Ferien kaum noch fragen, siehe ferienpause().
+    ferienpause: bool = True
 
     @staticmethod
     def from_env(telegram_only: bool = False) -> Config:
@@ -202,6 +204,7 @@ class Config:
             state_key=state_key,
             abendvorschau=abendvorschau,
             vorschau_nur_aenderungen=nur_aenderungen,
+            ferienpause=maybe("UNTISBOT_FERIENPAUSE", "ja").lower() not in AUS,
         )
 
 
@@ -401,6 +404,15 @@ ICONS = {
 
 
 @dataclass(frozen=True)
+class Ferien:
+    """Ein Eintrag der Ferienliste, beide Tage eingeschlossen."""
+
+    von: dt.date
+    bis: dt.date
+    name: str = ""
+
+
+@dataclass(frozen=True)
 class Change:
     kind: str
     lesson: Lesson
@@ -461,18 +473,30 @@ def normalise(period: Any,
     )
 
 
-#: Bricht die Verbindung schon beim Anmelden ab, wird nach so vielen
-#: Sekunden erneut versucht -- erst danach gilt der Durchlauf als
-#: gescheitert. Am 21.12. brachen von GitHub aus zwei Stunden lang einzelne
-#: Verbindungen ab ("Connection reset", "SSL EOF"), der naechste Versuch
-#: ging oft wieder durch. Ohne Wiederholung kostete jeder Abbruch einen
-#: ganzen Takt, und sechs davon in Folge beendeten den Lauf.
-VERBINDUNGSPAUSEN = (5, 15)
+#: Bricht die Verbindung schon beim Anmelden ab, wird so lange neu
+#: angeklopft: alle zwei Sekunden, hoechstens eine Minute.
+#:
+#: Seit dem 21.12. verwirft der WebUntis-Server von GitHub aus die ersten
+#: Verbindungen noch beim TLS-Handschlag ("Connection reset", "SSL EOF").
+#: Gemessen am 22.12. auf sechs Runnern: In 18 von 18 Faellen kam eine
+#: Verbindung durch, im schlechtesten beim 13. Versuch nach 29 Sekunden,
+#: und einmal offen hielt sie (90 von 90 Folgeanfragen). Adresse und
+#: TLS-Version spielten keine Rolle. 2.14 versuchte es dreimal und gab
+#: damit in drei von vier Faellen zu frueh auf.
+#:
+#: Zwei Grenzen, weil ein Abbruch sofort kommt, ein Timeout erst nach
+#: NETWORK_TIMEOUT: Die Zeit deckelt den einen, die Anzahl den anderen.
+VERBINDUNGSPAUSE = 2                          # Sekunden
+VERBINDUNGSVERSUCHE = 30
+VERBINDUNGSFRIST = 60                         # Sekunden
 
 #: Nur diese Fehler sind ein Abbruch der Leitung, den ein zweiter Versuch
 #: heilen kann. Eine abgelehnte Anmeldung oder eine Fehlerantwort des
 #: Servers wird nicht wiederholt -- die waere beim zweiten Mal dieselbe.
 VERBINDUNGSFEHLER = (requests.ConnectionError, requests.Timeout)
+
+#: Prozessweiter Cache fuer Untis.ferien(), Schluessel wie beim Stundenraster.
+_FERIEN_CACHE: dict[tuple[str, str], tuple[Ferien, ...]] = {}
 
 #: Prozessweiter Cache fuer Untis.timegrid(), Schluessel (Server, Schule).
 #: Siehe Docstring dort -- das Raster ist ueber ein Schuljahr praktisch
@@ -507,7 +531,8 @@ class Untis:
             password=self.cfg.untis_password,
             useragent=USER_AGENT,
         )
-        for pause in (*VERBINDUNGSPAUSEN, None):
+        frist = time.monotonic() + VERBINDUNGSFRIST
+        for versuch in range(1, VERBINDUNGSVERSUCHE + 1):
             try:
                 self._session.login()
                 break
@@ -519,14 +544,17 @@ class Untis:
                         "  Pruefe WEBUNTIS_USERNAME, WEBUNTIS_PASSWORD und "
                         "WEBUNTIS_SCHOOL."
                     ) from exc
-                if pause is None or not isinstance(exc, VERBINDUNGSFEHLER):
+                if (not isinstance(exc, VERBINDUNGSFEHLER)
+                        or versuch == VERBINDUNGSVERSUCHE
+                        or time.monotonic() >= frist):
                     raise UntisError(
-                        f"Verbindung zu {self.cfg.untis_server} fehlgeschlagen: {exc}"
+                        f"Verbindung zu {self.cfg.untis_server} fehlgeschlagen "
+                        f"({versuch}. Versuch): {exc}"
                     ) from exc
-                log.info("Verbindung zu WebUntis abgebrochen (%s) -- neuer "
-                         "Versuch in %d s", name, pause)
-                time.sleep(pause)
+                time.sleep(VERBINDUNGSPAUSE)
 
+        if versuch > 1:
+            log.info("Verbindung zu WebUntis erst im %d. Versuch", versuch)
         log.info("Bei WebUntis angemeldet (%s / %s)",
                  self.cfg.untis_server, self.cfg.untis_school)
         return self
@@ -623,6 +651,24 @@ class Untis:
 
         _TIMEGRID_CACHE[cache_key] = grid
         return grid
+
+    def ferien(self) -> tuple[Ferien, ...]:
+        """Ferien und Feiertage laut WebUntis; leer, wenn nicht abrufbar.
+
+        Einmal je Prozess, auch ein Fehlschlag: Gibt die Schule die Liste
+        nicht heraus, antwortet sie beim naechsten Mal genauso.
+        """
+        cache_key = (self.cfg.untis_server, self.cfg.untis_school)
+        if cache_key not in _FERIEN_CACHE:
+            try:
+                liste = tuple(sorted(
+                    (Ferien(h.start.date(), h.end.date(), str(h.name))
+                     for h in self._session.holidays()), key=lambda f: f.von))
+            except Exception as exc:
+                log.info("Ferienliste nicht abrufbar: %s", exc)
+                liste = ()
+            _FERIEN_CACHE[cache_key] = liste
+        return _FERIEN_CACHE[cache_key]
 
     def clamp(self, start: dt.date, end: dt.date) -> tuple[dt.date, dt.date]:
         """Beschneidet das Fenster auf ein einzelnes Schuljahr.
@@ -766,6 +812,34 @@ def interval_for(now: dt.datetime, busy: int, idle: int) -> int:
     lange bevor sie jemanden interessiert.
     """
     return busy if is_school_time(now) else idle
+
+
+#: So oft fragt der Bot WebUntis in der Ferienpause hoechstens. In der
+#: Laufkette kommt das nie zum Zug: Jeder Lauf fragt an seinem Anfang
+#: einmal, und er dauert kuerzer. Es deckelt nur sehr lange lokale Laeufe.
+FERIEN_ABFRAGE = 6 * 3600                     # Sekunden
+
+
+def ferienpause(heute: dt.date, ferien: Sequence[Ferien],
+                leer: bool = False) -> str:
+    """Pausiert der Bot heute? -> Grund in Worten, sonst "". Rein.
+
+    In den Ferien ja -- ausser am letzten freien Tag: Dann wird schon der
+    erste Schultag wieder normal ueberwacht, samt Abendvorschau. Ein
+    einzelner Feiertag ist damit nie eine Pause. Haengt ein Wochenende an
+    den Ferien, gilt es als frei.
+
+    leer ist der Rueckfall fuer Schulen, die die Ferienliste nicht
+    herausgeben: Steht eine ganze Woche nichts im Plan, sind Ferien.
+    """
+    def eintrag(tag: dt.date) -> Ferien | None:
+        return next((f for f in ferien if f.von <= tag <= f.bis), None)
+
+    morgen = heute + dt.timedelta(days=1)
+    jetzt = eintrag(heute)
+    if jetzt and (morgen.weekday() >= 5 or eintrag(morgen)):
+        return f"{jetzt.name or 'Ferien'} bis {jetzt.bis:%d.%m.}"
+    return "keine Stunden in den nächsten sieben Tagen" if leer else ""
 
 
 def chronological(lesson: Lesson) -> tuple[str, str, str]:
@@ -1886,6 +1960,7 @@ class Laufbericht:
     fehlschlaege: int = 0
     naechste: dt.datetime | None = None
     nachfolger: bool | None = None            # None: ohne Laufkette
+    pause: str = ""                           # Grund der Ferienpause
 
 
 def dauer_text(sekunden: float) -> str:
@@ -1911,7 +1986,10 @@ def statusbericht(bericht: Laufbericht | None, cfg: Config,
     zeilen.append(f"Letzte Abfrage: {bericht.letzte:%H:%M} Uhr · {zustand}")
     if bericht.meldung:
         zeilen.append(f"<i>{esc(bericht.meldung[:200])}</i>")
-    if bericht.naechste:
+    if bericht.pause:
+        zeilen.append(f"🏖 Ferienpause: {esc(bericht.pause)}. Ich sehe nur alle "
+                      "paar Stunden nach; Befehle beantworte ich weiter sofort.")
+    elif bericht.naechste:
         zeilen.append(f"Nächste Abfrage: gegen {bericht.naechste:%H:%M} Uhr")
 
     lauf = f"Lauf #{bericht.lauf}" if bericht.lauf else "Dieser Lauf"
@@ -3447,6 +3525,8 @@ class Result:
     changes: int = 0
     message: str = ""
     fatal: bool = False   # menschliches Eingreifen noetig -> Schleife beenden
+    ferien: tuple[Ferien, ...] = ()
+    leer: bool = False    # eine ganze Woche ohne Stunden, siehe ferienpause()
 
 
 def check_once(cfg: Config, dry_run: bool = False,
@@ -3462,17 +3542,21 @@ def check_once(cfg: Config, dry_run: bool = False,
     #    und das bei JEDEM Lauf statt nur den seltenen mit Aenderungen.
     #    Untis.timegrid() faengt eigene Fehler bereits ab (liefert {}),
     #    ein kaputtes Raster darf den Abruf der Stunden nie verhindern.
+    ferien: tuple[Ferien, ...] = ()
     try:
         with Untis(cfg) as untis:
+            ferien = untis.ferien()
             lessons = untis.timetable(*win)
             periods = untis.timegrid()
     except NothingToDo as exc:
-        return Result(IDLE, message=str(exc))
+        return Result(IDLE, message=str(exc), ferien=ferien,
+                      leer=cfg.lookahead_days >= 7)
     except AuthError as exc:
         return Result(FAILED, message=str(exc), fatal=True)
     except UntisError as exc:
         return Result(FAILED, message=str(exc))
 
+    ergebnis = functools.partial(Result, ferien=ferien)
     schluessel = cfg.state_key
     previous = load_state(state_path, schluessel)
     compare_win = overlap(win, previous.window)
@@ -3484,7 +3568,7 @@ def check_once(cfg: Config, dry_run: bool = False,
         if not dry_run:
             save_state(lessons, win, state_path, schluessel=schluessel)
             commit_state(state_path)
-        return Result(OK, message="Fenster komplett verschoben -- neu grundiert")
+        return ergebnis(OK, message="Fenster komplett verschoben -- neu grundiert")
 
     # -- Plausibilitaet
     bulk_note = ""
@@ -3499,7 +3583,7 @@ def check_once(cfg: Config, dry_run: bool = False,
                 save_state(previous.lessons, previous.window or win,
                            state_path, pending=pending_neu, schluessel=schluessel)
                 commit_state(state_path)
-            return Result(IDLE, message=f"Ungewoehnliche Lage gemerkt "
+            return ergebnis(IDLE, message=f"Ungewoehnliche Lage gemerkt "
                                         f"({sichtung}), warte auf "
                                         f"Bestaetigung: {exc}")
 
@@ -3515,7 +3599,7 @@ def check_once(cfg: Config, dry_run: bool = False,
         if not dry_run:
             save_state(lessons, win, state_path, schluessel=schluessel)
             commit_state(state_path)
-        return Result(OK, message=f"Erster Lauf: {len(lessons)} Stunden gemerkt, "
+        return ergebnis(OK, message=f"Erster Lauf: {len(lessons)} Stunden gemerkt, "
                                   "nichts gesendet")
 
     # -- vergleichen
@@ -3524,25 +3608,25 @@ def check_once(cfg: Config, dry_run: bool = False,
         if not dry_run:
             save_state(lessons, win, state_path, schluessel=schluessel)
             commit_state(state_path)
-        return Result(OK, message=f"Keine Aenderungen ({len(lessons)} Stunden)")
+        return ergebnis(OK, message=f"Keine Aenderungen ({len(lessons)} Stunden)")
 
     text = render(changes, today, bulk_note=bulk_note, periods=periods)
     if dry_run:
-        return Result(OK, changes=len(changes), message=text)
+        return ergebnis(OK, changes=len(changes), message=text)
 
     # -- melden. Erst danach speichern: Geht der Versand schief, wird die
     #    Aenderung beim naechsten Durchlauf erneut versucht statt verloren.
     try:
         send(cfg, text)
     except TelegramConfigError as exc:
-        return Result(FAILED, message=f"Telegram lehnt dauerhaft ab:\n{exc}",
+        return ergebnis(FAILED, message=f"Telegram lehnt dauerhaft ab:\n{exc}",
                       fatal=True)
     except TelegramError as exc:
-        return Result(FAILED, message=f"Versand fehlgeschlagen: {exc}")
+        return ergebnis(FAILED, message=f"Versand fehlgeschlagen: {exc}")
 
     save_state(lessons, win, state_path, schluessel=schluessel)
     commit_state(state_path)
-    return Result(OK, changes=len(changes),
+    return ergebnis(OK, changes=len(changes),
                   message=f"{len(changes)} Aenderung(en) gemeldet")
 
 
@@ -3621,6 +3705,11 @@ def watch(cfg: Config, minutes: int, interval: int,
     bis zu seinem Ende weiter. Nur ein fataler Fehler -- einer, den ein
     Mensch beheben muss -- beendet ihn mit Exit 1.
 
+    In den Ferien (ferienpause) fragt nur der erste Durchlauf eines Laufs
+    WebUntis, die uebrigen setzen aus. Der Takt laeuft dabei weiter: Kette,
+    Lebenszeichen und Befehle haengen an ihm. Den Takt selbst zu strecken
+    ginge schief -- laenger als der Lauf, und der endete nach Sekunden.
+
     Mit anmelden meldet der Lauf unterwegs einmal seinen Nachfolger an
     (nachfolger_faellig, nachfolger_anmelden). Nach jedem gelungenen
     Durchlauf geht ein Lebenszeichen raus, falls eingerichtet, und abends
@@ -3634,6 +3723,10 @@ def watch(cfg: Config, minutes: int, interval: int,
     consecutive_failures = 0
     angemeldet = anmelden is None        # ohne Kette nichts anzumelden
     vorschau_erledigt = ""
+    abfragen = 0
+    letzte_abfrage = beginn
+    ferien: tuple[Ferien, ...] = ()
+    leer = False                         # beides aus der letzten gelungenen Abfrage
     melder = melder or Stoerungsmelder(cfg)
     if bericht is not None:
         bericht.beginn = now_local(cfg.timezone)
@@ -3642,8 +3735,12 @@ def watch(cfg: Config, minutes: int, interval: int,
         run += 1
         started = clock()
 
+        pause = (ferienpause(now_local(cfg.timezone).date(), ferien, leer)
+                 if cfg.ferienpause and consecutive_failures == 0
+                 and started - letzte_abfrage < FERIEN_ABFRAGE else "")
         try:
-            result = check_once(cfg)
+            result = (Result(IDLE, message=f"Ferienpause: {pause}") if pause
+                      else check_once(cfg))
         except Exception as exc:
             # Ein unerwarteter Fehler darf nicht den Rest der Stunde kosten.
             # Ohne dieses Netz beendete jede uebersehene Ausnahme den Job --
@@ -3660,6 +3757,11 @@ def watch(cfg: Config, minutes: int, interval: int,
         # Arbeit ohne Meldung, kein Ausfall.
         if result.status != FAILED:
             lebenszeichen(cfg.ping_url)
+        if not pause:
+            abfragen += 1
+            letzte_abfrage = started
+        if result.status != FAILED and not pause:
+            ferien, leer = result.ferien, result.leer
             # Nach einem Fehlschlag nicht: Dann klemmt WebUntis, und die
             # Vorschau scheiterte am selben Abruf.
             vorschau_erledigt = abendvorschau(cfg, vorschau_erledigt)
@@ -3674,7 +3776,7 @@ def watch(cfg: Config, minutes: int, interval: int,
             log.warning("Durchlauf %d fehlgeschlagen (%d in Folge): %s",
                         run, consecutive_failures, result.message)
             melder.fehlschlag(result.message)
-        else:
+        elif not pause:
             consecutive_failures = 0
             melder.erfolg()
 
@@ -3693,17 +3795,19 @@ def watch(cfg: Config, minutes: int, interval: int,
         if remaining < takt:
             break
         # Die eigene Laufzeit abziehen, damit der Takt nicht wegdriftet.
-        pause = max(0.0, takt - (clock() - started))
+        wartezeit = max(0.0, takt - (clock() - started))
         if bericht is not None:
             jetzt = now_local(cfg.timezone)
-            bericht.durchlaeufe = run
-            bericht.letzte = jetzt
-            bericht.ergebnis = result.status
-            bericht.meldung = first_line
+            if not pause:
+                bericht.durchlaeufe = abfragen
+                bericht.letzte = jetzt
+                bericht.ergebnis = result.status
+                bericht.meldung = first_line
+            bericht.pause = pause
             bericht.fehlschlaege = consecutive_failures
             bericht.nachfolger = None if anmelden is None else angemeldet
-            bericht.naechste = jetzt + dt.timedelta(seconds=pause)
-        sleeper(pause)
+            bericht.naechste = jetzt + dt.timedelta(seconds=wartezeit)
+        sleeper(wartezeit)
 
     print(f"Fertig: {run} Durchlaeufe.")
     return 0
@@ -3765,6 +3869,11 @@ def selftest(cfg: Config, state_path: Path = STATE_FILE) -> int:
                                 if y.start.date() <= today <= y.end.date()), None)
                 print(f"  [info] Schuljahr heute: "
                       f"{current.name if current else 'keines (Ferien)'}")
+            ferien = [f for f in untis.ferien() if f.bis >= dt.date.today()]
+            print("  [info] Naechste Ferien: "
+                  + (f"{ferien[0].name} {ferien[0].von:%d.%m.}-{ferien[0].bis:%d.%m.}"
+                     if ferien else "Ferienliste nicht abrufbar -- der Bot pausiert, "
+                                    "wenn eine Woche nichts im Plan steht"))
             start, end = window_of(cfg.lookahead_days, dt.date.today())
             try:
                 lessons = untis.timetable(start, end)
